@@ -4,6 +4,8 @@ import os
 
 import requests
 
+from screeners.http_retry import request_with_retry
+
 
 class GapStore:
     def __init__(self):
@@ -13,7 +15,8 @@ class GapStore:
         self.headers = {"apikey": key, "Authorization": f"Bearer {key}"}
 
     def get(self, path):
-        response = requests.get(self.url + path, headers={**self.headers, "Cache-Control": "no-cache"}, timeout=45)
+        response = request_with_retry("gap storage read", requests.get, self.url + path,
+                                      headers={**self.headers, "Cache-Control": "no-cache"}, timeout=45)
         if response.status_code == 404:
             return None
         if not response.ok:
@@ -24,10 +27,14 @@ class GapStore:
         return response.json()
 
     def put(self, path, value, create=False):
-        response = requests.post(self.url + path,
-                                 headers={**self.headers, "Content-Type": "application/json",
-                                          "x-upsert": "false" if create else "true", "cache-control": "no-cache"},
-                                 json=value, timeout=60)
+        headers = {**self.headers, "Content-Type": "application/json",
+                   "x-upsert": "false" if create else "true", "cache-control": "no-cache"}
+        # Never replay an ambiguous first-writer claim (including Telegram delivery).
+        if create:
+            response = requests.post(self.url + path, headers=headers, json=value, timeout=60)
+        else:
+            response = request_with_retry("gap storage upsert", requests.post, self.url + path,
+                                          headers=headers, json=value, timeout=60)
         if create and response.status_code in (400, 409):
             try:
                 body = response.json()

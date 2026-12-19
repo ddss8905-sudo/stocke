@@ -63,6 +63,7 @@ def prepare(store, market, reference_date):
     existing = store.get(path)
     if baseline_ready(existing, market):
         return existing
+    print(f"[INFO] gap224 {market}: collecting baseline {reference_date}", flush=True)
     selected, histories, sectors = prepare_sources(market, reference_date)
     if selected.empty:
         raise RuntimeError("empty_universe")
@@ -89,6 +90,7 @@ def prepare(store, market, reference_date):
                 "prepared_at": utc_now().isoformat(), "status": "partial" if missing else "complete",
                 "scope": "liquid_universe", "selected_count": len(selected), "target_count": len(stocks),
                 "valid_history_count": valid_count, "excluded_count": len(excluded), "missing_count": len(missing), "stocks": stocks}
+    print(f"[INFO] gap224 {market}: saving baseline {reference_date}, {len(stocks)} targets", flush=True)
     store.put(path, baseline)
     return baseline
 
@@ -100,6 +102,14 @@ def publish(store, market, session_date, snapshot):
     latest = store.get(f"{market}/latest.json")
     if not latest or latest["session_date"] <= session_date:
         store.put(f"{market}/latest.json", snapshot)
+
+
+def prepare_and_sync(store, market, reference):
+    baseline = prepare(store, market, reference)
+    saved = store.get(f"{market}/{reference}/summary.json")
+    if saved and saved.get("next_baseline_status") in ("partial", "failed"):
+        publish(store, market, reference, {**saved, "next_baseline_status": baseline["status"]})
+    return baseline
 
 
 def matches_previous(market, stock, quote):
@@ -224,7 +234,11 @@ def prepare_after_scan(store, market, context, summary):
         status = "failed"
         http = getattr(getattr(error, "response", None), "status_code", None)
         print(f"[ERROR] gap224 {market}: next baseline {type(error).__name__}{f' HTTP {http}' if http else ''}; saved scan kept")
-    publish(store, market, day, {**summary, "next_baseline_status": status})
+    try:
+        publish(store, market, day, {**summary, "next_baseline_status": status})
+    except Exception as error:
+        print(f"[ERROR] gap224 {market}: baseline status update {type(error).__name__}; saved scan kept")
+        return "failed"
     return status
 
 
@@ -247,7 +261,7 @@ def main():
     try:
         if args.mode == "prepare":
             reference = context.get("completed_date", context["reference_date"])
-            baseline = prepare(store, args.market, reference)
+            baseline = prepare_and_sync(store, args.market, reference)
             print(f"[INFO] gap224 prepared {args.market}: {baseline['target_count']} targets, reference={reference}")
             return
         if not context["is_session"]:
@@ -256,13 +270,17 @@ def main():
         minutes = context["minutes_since_open"]
         now = utc_now()
         if minutes < 0:
-            prepare(store, args.market, context["reference_date"])
+            prepare_and_sync(store, args.market, context["reference_date"])
             publish(store, args.market, context["date"], {"status": "waiting", "events": [], "telegram_configured": configured()})
             return
         closing_ready = now >= context["ready_at"]
         if args.mode == "auto" and minutes > 90 and not closing_ready:
-            print("[INFO] outside gap scan window; skipped")
-            return
+            if previous.get("status") == "complete" and not any(
+                previous.get("notifications", {}).get(key) for key in ("unknown", "sending", "failed", "storage_error")
+            ):
+                print("[INFO] opening scan already complete; awaiting close")
+                return
+            print(f"[INFO] gap224 {args.market}: delayed opening scan at +{minutes} minutes")
         if args.mode == "reconcile" and not closing_ready:
             raise RuntimeError("market_not_closed")
         summary = scan(store, args.market, context, reconcile=args.mode == "reconcile" or closing_ready)
@@ -276,9 +294,10 @@ def main():
             raise SystemExit(1)
     except Exception as error:
         # No exception text from provider requests: it could contain authentication data.
-        latest = store.get(f"{args.market}/{context['date']}/summary.json") or previous
-        publish(store, args.market, context["date"], {**latest, "status": "failed", "error": type(error).__name__,
-                                                     "events": latest.get("events", []), "telegram_configured": configured()})
+        if args.mode != "prepare" and context["is_session"] and context["minutes_since_open"] >= 0:
+            latest = store.get(f"{args.market}/{context['date']}/summary.json") or previous
+            publish(store, args.market, context["date"], {**latest, "status": "failed", "error": type(error).__name__,
+                                                         "events": latest.get("events", []), "telegram_configured": configured()})
         status = getattr(getattr(error, "response", None), "status_code", None)
         print(f"[ERROR] gap224 {args.market}: {type(error).__name__}{f' HTTP {status}' if status else ''}; previous records preserved")
         raise SystemExit(1) from None

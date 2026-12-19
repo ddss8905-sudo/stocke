@@ -6,6 +6,7 @@ import pandas as pd
 import requests
 
 from .gap224 import positive
+from .http_retry import request_with_retry
 
 
 _kis_client = None
@@ -55,14 +56,18 @@ def refresh_kis_history(ticker, session_date):
 
 
 def yahoo_quote(ticker, session_date, reference_date):
-    response = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
-                            params={"range": "1mo", "interval": "1d", "includePrePost": "false"},
-                            headers={"User-Agent": "Mozilla/5.0 Stocke/1.0"}, timeout=20)
+    from .nasdaq import fill_regular_close
+
+    response = request_with_retry(
+        "Yahoo opening quote", requests.get, f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
+        params={"range": "1mo", "interval": "1d", "includePrePost": "false"},
+        headers={"User-Agent": "Mozilla/5.0 Stocke/1.0"}, timeout=20)
     response.raise_for_status()
     result = response.json()["chart"]["result"][0]
     market_time = result.get("meta", {}).get("regularMarketTime")
     if not market_time or pd.Timestamp(market_time, unit="s", tz="UTC").tz_convert("America/New_York").strftime("%Y-%m-%d") != session_date:
         return None
+    fill_regular_close(result, session_date)
     quote = result["indicators"]["quote"][0]
     rows = {}
     for i, timestamp in enumerate(result.get("timestamp") or []):

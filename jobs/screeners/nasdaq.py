@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from io import StringIO
 from typing import Dict, List
-from urllib.request import urlopen
 
 import pandas as pd
 import requests
@@ -19,6 +18,7 @@ from .common import (
     start_date,
 )
 from .sectors import calculate_sector_strength
+from .http_retry import TRANSIENT, RETRY_STATUS, request_with_retry
 
 
 NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
@@ -59,8 +59,9 @@ EXCLUDE_NAME_KEYWORDS = [
 
 
 def fetch_universe() -> pd.DataFrame:
-    with urlopen(NASDAQ_LISTED_URL, timeout=30) as response:
-        content = response.read().decode("utf-8")
+    response = request_with_retry("NASDAQ listing", requests.get, NASDAQ_LISTED_URL, timeout=30)
+    response.raise_for_status()
+    content = response.content.decode("utf-8")
 
     rows = []
     reader = csv.DictReader(StringIO(content), delimiter="|")
@@ -79,7 +80,8 @@ def fetch_universe() -> pd.DataFrame:
 
 
 def fetch_liquidity_prefilter(listed: pd.DataFrame) -> pd.DataFrame:
-    response = requests.get(
+    response = request_with_retry(
+        "NASDAQ liquidity", requests.get,
         NASDAQ_SCREENER_URL,
         params={
             "tableonly": "true",
@@ -150,6 +152,27 @@ def unix_time(value: str) -> int:
     return int(datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp())
 
 
+def fill_regular_close(result, session_date):
+    # Yahoo can publish the regular price before populating the last daily close.
+    stamps = result.get("timestamp") or []
+    meta = result.get("meta") or {}
+    market_time = meta.get("regularMarketTime")
+    price = meta.get("regularMarketPrice")
+    if not stamps or not market_time or not price:
+        return
+    quote = (result.get("indicators", {}).get("quote") or [{}])[0]
+    if any(len(quote.get(key) or []) != len(stamps) for key in ("close", "low", "high")):
+        return
+    if quote["close"][-1] is not None:
+        return
+    for stamp in (market_time, stamps[-1]):
+        if pd.Timestamp(stamp, unit="s", tz="UTC").tz_convert("America/New_York").strftime("%Y-%m-%d") != session_date:
+            return
+    low, high = quote["low"][-1], quote["high"][-1]
+    if low and high and 0 < low <= price <= high and market_time >= stamps[-1]:
+        quote["close"][-1] = price
+
+
 def download_yahoo_chart(ticker: str, start: str, end: str) -> pd.DataFrame:
     period1 = unix_time(start)
     period2 = unix_time((date.fromisoformat(end) + timedelta(days=1)).isoformat())
@@ -181,6 +204,7 @@ def download_yahoo_chart(ticker: str, start: str, end: str) -> pd.DataFrame:
             print(f"[WARN] no Yahoo chart result for {ticker}")
             return pd.DataFrame(columns=OHLCV_COLUMNS)
 
+        fill_regular_close(result, end)
         timestamps = result.get("timestamp") or []
         quote = (result.get("indicators", {}).get("quote") or [None])[0]
         if not timestamps or not quote:
@@ -213,9 +237,30 @@ def select_top_by_adv(end_date: str) -> pd.DataFrame:
     listed = fetch_universe()
     if listed.empty:
         raise RuntimeError("NASDAQ official listing returned no common-stock symbols.")
-    universe = fetch_liquidity_prefilter(listed)
     start = (date.fromisoformat(end_date) - timedelta(days=45)).isoformat()
-    recent = download_in_chunks(universe["ticker"].tolist(), start, end_date, chunk_size=200)
+    try:
+        universe = fetch_liquidity_prefilter(listed)
+    except (*TRANSIENT, requests.HTTPError) as exc:
+        if isinstance(exc, requests.exceptions.SSLError) or (
+            isinstance(exc, requests.HTTPError) and exc.response.status_code not in RETRY_STATUS
+        ):
+            raise
+        print("[WARN] NASDAQ liquidity unavailable; ranking listed symbols by dated Yahoo volume", flush=True)
+        recent = download_in_chunks(listed["ticker"].tolist(), start, end_date)
+        liquidity = {}
+        for ticker, frame in recent.items():
+            if frame.empty or str(frame.index[-1])[:10] != end_date:
+                continue
+            last = frame.iloc[-1]
+            if last.close >= CFG.min_price and last.volume > 0:
+                liquidity[ticker] = float(last.close * last.volume)
+        if len(recent) < .9 * len(listed) or len(liquidity) < min(CFG.universe_size, len(listed)):
+            raise RuntimeError("Insufficient NASDAQ fallback coverage") from None
+        ranked = sorted(liquidity, key=liquidity.get, reverse=True)[:LIQUIDITY_PREFILTER_SIZE]
+        recent = {ticker: recent[ticker] for ticker in ranked}
+        universe = listed.assign(sector_name=None)
+    else:
+        recent = download_in_chunks(universe["ticker"].tolist(), start, end_date, chunk_size=200)
     names = universe.set_index("ticker")["security_name"].to_dict()
     sectors = universe.set_index("ticker")["sector_name"].to_dict()
 

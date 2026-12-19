@@ -308,6 +308,75 @@ class TelegramTests(unittest.TestCase):
                 self.assertRaises(RuntimeError, store.put, "test", {}, create=True)
 
 
+class RecoveryTests(unittest.TestCase):
+    @patch("screeners.http_retry.time.sleep")
+    def test_transient_storage_retries_but_claim_and_denial_do_not(self, sleep):
+        with patch.dict(os.environ, {"SUPABASE_URL": "https://example.invalid", "SUPABASE_SERVICE_ROLE_KEY": "test"}):
+            store = GapStore()
+        ok = Mock(status_code=200, ok=True)
+        ok.json.return_value = {"done": True}
+        with patch("gap_store.requests.get", side_effect=[requests.ReadTimeout(), Mock(status_code=503, headers={}), ok]):
+            self.assertEqual(store.get("test"), {"done": True})
+        broken = requests.exceptions.ChunkedEncodingError()
+        with patch("gap_store.requests.post", side_effect=[broken, ok]):
+            self.assertTrue(store.put("test", {}))
+        with patch("gap_store.requests.post", side_effect=broken) as post:
+            self.assertRaises(type(broken), store.put, "test", {}, create=True)
+            self.assertEqual(post.call_count, 1)
+        with patch("gap_store.requests.post", return_value=Mock(status_code=401, ok=False)) as post:
+            self.assertRaises(RuntimeError, store.put, "test", {})
+            self.assertEqual(post.call_count, 1)
+        self.assertEqual(sleep.call_count, 3)
+
+    def test_delayed_auto_scan_catches_up_once(self):
+        ctx = {**context(), "is_session": True, "minutes_since_open": 180,
+               "ready_at": NOW + pd.Timedelta(hours=8)}
+        for status in ("failed", "partial", "waiting", None, "complete"):
+            store = MemoryStore()
+            if status:
+                store.put(f"KOSDAQ/{DAY}/summary.json", {"status": status})
+            with patch.object(sys, "argv", ["gap", "--market", "KOSDAQ", "--mode", "auto"]), \
+                    patch.object(run_gap224, "session_context", return_value=ctx), \
+                    patch.object(run_gap224, "utc_now", return_value=NOW + pd.Timedelta(hours=3)), \
+                    patch.object(run_gap224, "GapStore", return_value=store), \
+                    patch.object(run_gap224, "configured", return_value=False), \
+                    patch.object(run_gap224, "scan") as scan:
+                run_gap224.main()
+                self.assertEqual(scan.call_count, int(status != "complete"))
+
+    def test_prepare_updates_failed_notice_without_replacing_newer_day(self):
+        store, _ = prepared_store()
+        run_gap224.publish(store, "KOSDAQ", REFERENCE, {"next_baseline_status": "failed", "checked_count": 78})
+        run_gap224.publish(store, "KOSDAQ", DAY, {"status": "waiting"})
+        run_gap224.prepare_and_sync(store, "KOSDAQ", REFERENCE)
+        saved = store.get(f"KOSDAQ/{REFERENCE}/summary.json")
+        self.assertEqual((saved["next_baseline_status"], saved["checked_count"]), ("complete", 78))
+        self.assertEqual(store.get("KOSDAQ/latest.json")["session_date"], DAY)
+
+    def test_yahoo_missing_close_requires_matching_regular_price(self):
+        from screeners.nasdaq import fill_regular_close
+        stamp = int(pd.Timestamp(DAY + "T13:30Z").timestamp())
+        for offset, price, expected in [(3600, 101, 101), (-86400, 101, None), (3600, 110, None)]:
+            bar = {"low": [98], "high": [104], "close": [None]}
+            result = {"timestamp": [stamp], "indicators": {"quote": [bar]},
+                      "meta": {"regularMarketTime": stamp + offset, "regularMarketPrice": price}}
+            fill_regular_close(result, DAY)
+            self.assertEqual(bar["close"][-1], expected)
+
+    def test_nasdaq_fallback_uses_reference_day_liquidity_and_reuses_bars(self):
+        from screeners import nasdaq
+        listed = pd.DataFrame({"ticker": ["A", "B"], "security_name": ["A", "B"]})
+        frames = {"A": history(), "B": history()}
+        frames["B"].iloc[-1, 4] *= 2
+        with patch.object(nasdaq, "fetch_universe", return_value=listed), \
+                patch.object(nasdaq, "fetch_liquidity_prefilter", side_effect=requests.ReadTimeout), \
+                patch.object(nasdaq, "download_in_chunks", return_value=frames) as download, \
+                patch.object(nasdaq, "LIQUIDITY_PREFILTER_SIZE", 1):
+            self.assertEqual(nasdaq.select_top_by_adv(REFERENCE).ticker.tolist(), ["B"])
+            download.assert_called_once()
+            self.assertRaises(RuntimeError, nasdaq.select_top_by_adv, DAY)
+
+
 class CalendarTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
