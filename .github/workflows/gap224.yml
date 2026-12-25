@@ -16,11 +16,7 @@ on:
         type: choice
         options: [scan, prepare, reconcile, test-telegram]
   schedule:
-    - cron: '7 8 * * 1-5'
-      timezone: Asia/Seoul
-    - cron: '5,15,30 9,10 * * 1-5'
-      timezone: Asia/Seoul
-    - cron: '55 16 * * 1-5'
+    - cron: '15 9 * * 1-5'
       timezone: Asia/Seoul
     - cron: '17 8 * * 1-5'
       timezone: America/New_York
@@ -48,7 +44,7 @@ jobs:
         run: |
           python - <<'PY'
           import json, os
-          korean = {'7 8 * * 1-5', '5,15,30 9,10 * * 1-5', '55 16 * * 1-5'}
+          korean = {'15 9 * * 1-5'}
           market = os.environ.get('MARKET', '')
           if os.environ['EVENT'] == 'workflow_dispatch':
               if market not in ('NASDAQ', 'KOSDAQ', 'KOSPI_API'):
