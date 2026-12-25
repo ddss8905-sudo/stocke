@@ -106,3 +106,7 @@ create index if not exists screening_results_run_score_idx
 
 create index if not exists screening_results_candidates_idx
   on screening_results (market, run_date desc, is_candidate, entry_trigger);
+
+-- Restrict direct access to server-side jobs.
+alter table public.screening_runs enable row level security;
+alter table public.screening_results enable row level security;
