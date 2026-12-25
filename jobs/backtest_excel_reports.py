@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import math
 import os
@@ -10,15 +12,10 @@ import numpy as np
 import pandas as pd
 from openpyxl import Workbook, load_workbook
 
-from export_excel_report import (
-    KiwoomClient,
-    is_excluded_name,
-    is_valid_domestic_ticker,
-    load_env_file,
-    pykrx_download_one,
-    style_sheet,
-    write_table,
-)
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from export_excel_report import KiwoomClient
 from screeners import nasdaq
 
 
@@ -140,6 +137,7 @@ def prefer_report_file(candidate: Path, current: Path) -> bool:
 
 
 def load_signals(reports_root: Path, extra_roots: Iterable[Path], backtest_date: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    from export_excel_report import is_valid_domestic_ticker, is_excluded_name
     target = parse_iso_date(backtest_date)
     signals = []
     source_rows = []
@@ -246,6 +244,7 @@ def fetch_domestic_prices(
     client: Optional[KiwoomClient],
     prefer_kiwoom: bool,
 ) -> Dict[str, dict]:
+    from export_excel_report import pykrx_download_one
     prices = {}
     start = (parse_iso_date(start_date) - timedelta(days=5)).isoformat()
 
@@ -499,6 +498,7 @@ def clean_cell(value):
 
 
 def write_dataframe_sheet(wb: Workbook, name: str, df: pd.DataFrame) -> None:
+    from export_excel_report import style_sheet
     ws = wb.create_sheet(name)
     if df.empty:
         df = pd.DataFrame(columns=df.columns)
@@ -525,6 +525,7 @@ def write_backtest_workbook(
     stop_loss_pct: Optional[float],
     stop_atr_multiple: Optional[float],
 ) -> Path:
+    from export_excel_report import write_table
     wb = Workbook()
     ws = wb.active
     ws.title = "Summary"
@@ -563,6 +564,7 @@ def write_backtest_workbook(
 
 
 def main() -> None:
+    from export_excel_report import load_env_file, KiwoomClient
     parser = argparse.ArgumentParser()
     parser.add_argument("--backtest-date", default=date.today().isoformat())
     parser.add_argument("--reports-root", type=Path, default=Path("reports"))
