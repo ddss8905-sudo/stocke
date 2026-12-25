@@ -9,11 +9,11 @@ NASDAQ and KOSDAQ trend-following screener dashboard for Vercel.
 
 ## Execution
 - NASDAQ and KOSDAQ run on demand from the dashboard.
-- GitHub Actions workflows keep `workflow_dispatch` enabled and do not run on a daily schedule.
+- Standard scans are manual. Korean gap scans are scheduled once at 09:15 Asia/Seoul on weekdays. NASDAQ gap scans follow New York time.
 
 ## Setup
 1. Create a Supabase project.
-2. Run `db/setup_supabase.sql` in the Supabase SQL editor for a fresh database.
+2. Run `db/schema.sql` in the Supabase SQL editor for a fresh database.
    - If you prefer separate files, run `db/schema.sql` first, then any files in `db/migrations`.
 3. Add these secrets to GitHub Actions:
    - `SUPABASE_URL`
@@ -21,9 +21,6 @@ NASDAQ and KOSDAQ trend-following screener dashboard for Vercel.
 4. Add the same values to Vercel environment variables.
    - `SUPABASE_URL`
    - `SUPABASE_SERVICE_ROLE_KEY`
-   - `GITHUB_ACTIONS_TOKEN`
-   - `GITHUB_REPOSITORY` (defaults to `ddss8905-sudo/stocke`)
-   - `GITHUB_DISPATCH_BRANCH` (defaults to `main`)
    - `KIS_APP_KEY`
    - `KIS_APP_SECRET`
    - `KIS_BASE_URL` (defaults to Korea Investment production OpenAPI)
@@ -47,15 +44,7 @@ If Supabase environment variables are not set, the Python job writes a local JSO
 If Vercel environment variables are not set, the web app displays sample rows.
 
 ## On-demand screening
-The dashboard includes a `Run now` button. It calls `/api/run-screener`, which triggers the matching GitHub Actions workflow through `workflow_dispatch`.
-
-Create a GitHub fine-grained token with access to this repository and Actions workflow permission, then add it to Vercel as:
-
-```text
-GITHUB_ACTIONS_TOKEN=...
-```
-
-The button starts the workflow. Results appear after the workflow finishes and uploads new rows to Supabase.
+Open the workflow from the dashboard, sign in with GitHub write access and choose Run workflow. For gap scans select the market and scan or prepare. Refresh results after completion. The web app needs no GitHub dispatch token.
 
 ## KOSPI API market
 `KOSPI_API` uses Korea Investment OpenAPI credentials from GitHub Actions secrets:
